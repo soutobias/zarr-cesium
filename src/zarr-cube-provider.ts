@@ -22,7 +22,13 @@ import {
   type ZarrSelectorsProps
 } from './types';
 import { colormapBuilder } from './jsColormaps';
-import { updateImgData } from './webgl-utils';
+import {
+  createColorRampTexture,
+  createProgram,
+  createShader,
+  updateImgData
+} from './webgl-utils';
+import { vertexShaderSource, fragmentShaderSource } from './shaders';
 import {
   Viewer,
   Rectangle,
@@ -126,6 +132,22 @@ export class ZarrCubeProvider {
   private horizontalPrimitives: Primitive | null = null;
   private verticalLonPrimitives: Primitive | null = null;
   private verticalLatPrimitives: Primitive | null = null;
+  private gl: WebGL2RenderingContext | null = null;
+  private glProgram: WebGLProgram | null = null;
+  private colorTexture: WebGLTexture | null = null;
+  private uniforms: { [key: string]: WebGLUniformLocation | null } = {};
+  private quadBuffer: WebGLBuffer | null = null;
+  private positionLocation: number = 0;
+  private texCoordLocation: number = 0;
+  /** When true, WebGL2 initialised successfully and GPU rendering is active. */
+  public isWebGLReady: boolean = false;
+  /** VAO caches vertex attribute state so it does not need to be re-specified per draw. */
+  private vao: WebGLVertexArrayObject | null = null;
+  /** FBO used for offscreen rendering — avoids resizing the canvas backing buffer. */
+  private fbo: WebGLFramebuffer | null = null;
+  private fboTexture: WebGLTexture | null = null;
+  private fboWidth: number = 0;
+  private fboHeight: number = 0;
   /**
    * Creates a new instance of {@link ZarrCubeProvider}.
    *
@@ -152,6 +174,7 @@ export class ZarrCubeProvider {
     this.colormap = options.colormap ?? DEFAULT_COLORMAP;
     const colors = colormapBuilder(this.colormap);
     this.colorScale = { min, max, colors };
+    this.initWebGL();
   }
 
   /**
@@ -354,6 +377,7 @@ export class ZarrCubeProvider {
     }
     if (opacity !== undefined) {
       this.opacity = opacity;
+      this.updateColormapTexture();
     }
     if (scale !== undefined) {
       const [min, max] = scale;
@@ -361,8 +385,10 @@ export class ZarrCubeProvider {
       this.colorScale.max = max;
     }
     if (colormap !== undefined) {
+      this.colormap = colormap;
       const colors = colormapBuilder(colormap);
       this.colorScale.colors = colors;
+      this.updateColormapTexture();
     }
     this.updateSlices({
       latIndex: this.latSliceIndex,
@@ -403,16 +429,218 @@ export class ZarrCubeProvider {
     return { viewer, nx, ny, nz, indicesOrder, strides, rect };
   }
 
-  private createCanvas(
-    width: number,
-    height: number
-  ): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; imgData: ImageData } {
+  private initWebGL(): void {
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
-    const imgData = ctx.createImageData(width, height);
-    return { canvas, ctx, imgData };
+    canvas.width = 1;
+    canvas.height = 1;
+    // preserveDrawingBuffer is false because we read back via readPixels() into an FBO,
+    // which avoids the performance cost of keeping the default framebuffer alive.
+    this.gl = canvas.getContext('webgl2', {
+      preserveDrawingBuffer: false,
+      premultipliedAlpha: false
+    }) as WebGL2RenderingContext;
+
+    if (!this.gl) {
+      console.warn('WebGL2 not supported; falling back to CPU rendering for cube slices');
+      return;
+    }
+
+    const gl = this.gl;
+    const vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexShaderSource);
+    const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
+    if (!vertexShader || !fragmentShader) {
+      console.error('Cube slice shader creation failed');
+      return;
+    }
+
+    this.glProgram = createProgram(gl, vertexShader, fragmentShader);
+    if (!this.glProgram) return;
+
+    this.updateColormapTexture();
+
+    const positions = new Float32Array([
+      -1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, -1, 1, 0, 1, 1, -1, 1, 0, 1, 1, 1, 1
+    ]);
+
+    // Use a VAO to encapsulate vertex attribute state — set up once, bind per draw.
+    // This avoids redundant enableVertexAttribArray/vertexAttribPointer calls on each
+    // of the three slice renders (elevation, longitude, latitude) per update.
+    // This matches the design pattern used by deck.gl's luma.gl rendering engine.
+    this.vao = gl.createVertexArray();
+    gl.bindVertexArray(this.vao);
+
+    this.quadBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+
+    this.positionLocation = gl.getAttribLocation(this.glProgram, 'a_position');
+    this.texCoordLocation = gl.getAttribLocation(this.glProgram, 'a_texCoord');
+
+    gl.enableVertexAttribArray(this.positionLocation);
+    gl.vertexAttribPointer(this.positionLocation, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(this.texCoordLocation);
+    gl.vertexAttribPointer(this.texCoordLocation, 2, gl.FLOAT, false, 16, 8);
+
+    gl.bindVertexArray(null);
+
+    // Create a Framebuffer Object (FBO) for offscreen rendering.
+    // Rendering to an FBO avoids resizing the canvas backing buffer on every call and
+    // allows explicit readback via readPixels() — the same approach used by deck.gl layers.
+    this.fbo = gl.createFramebuffer();
+
+    this.uniforms = {
+      u_dataTexture: gl.getUniformLocation(this.glProgram, 'u_dataTexture'),
+      u_colorRamp: gl.getUniformLocation(this.glProgram, 'u_colorRamp'),
+      u_min: gl.getUniformLocation(this.glProgram, 'u_min'),
+      u_max: gl.getUniformLocation(this.glProgram, 'u_max'),
+      u_noDataMin: gl.getUniformLocation(this.glProgram, 'u_noDataMin'),
+      u_noDataMax: gl.getUniformLocation(this.glProgram, 'u_noDataMax'),
+      u_fillValue: gl.getUniformLocation(this.glProgram, 'u_fillValue'),
+      u_useFillValue: gl.getUniformLocation(this.glProgram, 'u_useFillValue'),
+      u_scaleFactor: gl.getUniformLocation(this.glProgram, 'u_scaleFactor'),
+      u_addOffset: gl.getUniformLocation(this.glProgram, 'u_addOffset')
+    };
+
+    this.isWebGLReady = true;
+  }
+
+  private updateColormapTexture(): void {
+    if (!this.gl) return;
+    if (this.colorTexture) this.gl.deleteTexture(this.colorTexture);
+    this.colorTexture = createColorRampTexture(
+      this.gl,
+      this.colorScale.colors as number[][],
+      this.opacity
+    );
+  }
+
+  private renderSliceWithWebGL(data: Float32Array, width: number, height: number): HTMLCanvasElement {
+    if (!this.isWebGLReady || !this.gl || !this.glProgram || !this.fbo || !this.vao) {
+      // CPU fallback when WebGL2 is unavailable (isWebGLReady is set by initWebGL on success)
+      const outputCanvas = document.createElement('canvas');
+      outputCanvas.width = width;
+      outputCanvas.height = height;
+      const ctx = outputCanvas.getContext('2d')!;
+      const imgData = ctx.createImageData(width, height);
+      for (let i = 0; i < data.length; i++) {
+        updateImgData(data[i], i * 4, imgData, this.colorScale, this.opacity);
+      }
+      ctx.putImageData(imgData, 0, 0);
+      return outputCanvas;
+    }
+
+    const gl = this.gl;
+
+    // Resize the FBO colour-attachment texture only when the slice dimensions change.
+    // This avoids allocating GPU memory on every render call (canvas-resize overhead).
+    if (this.fboWidth !== width || this.fboHeight !== height) {
+      if (this.fboTexture) gl.deleteTexture(this.fboTexture);
+
+      this.fboTexture = gl.createTexture();
+      if (!this.fboTexture) {
+        console.error('Failed to create FBO texture for cube slice');
+        const empty = document.createElement('canvas');
+        empty.width = width;
+        empty.height = height;
+        return empty;
+      }
+
+      gl.bindTexture(gl.TEXTURE_2D, this.fboTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        this.fboTexture,
+        0
+      );
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      this.fboWidth = width;
+      this.fboHeight = height;
+    }
+
+    // Upload raw float data as an R32F texture
+    const dataTexture = gl.createTexture();
+    if (!dataTexture) {
+      console.error('Failed to create WebGL data texture for cube slice');
+      const empty = document.createElement('canvas');
+      empty.width = width;
+      empty.height = height;
+      return empty;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, dataTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // Render to the FBO (offscreen), not the canvas backing buffer
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.useProgram(this.glProgram);
+    gl.viewport(0, 0, width, height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    // Bind the VAO to restore the pre-configured vertex attribute state
+    gl.bindVertexArray(this.vao);
+
+    // Bind textures
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, dataTexture);
+    gl.uniform1i(this.uniforms.u_dataTexture, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTexture);
+    gl.uniform1i(this.uniforms.u_colorRamp, 1);
+
+    // Set uniforms.
+    // noDataMin/Max span the full float32 range to effectively disable the out-of-range
+    // discard in the fragment shader — we rely on NaN detection only for invalid pixels.
+    const FLOAT32_FULL_MIN = -3.4e38; // approx -FLT_MAX, disables noData lower bound
+    const FLOAT32_FULL_MAX = 3.4e38;  // approx +FLT_MAX, disables noData upper bound
+    gl.uniform1f(this.uniforms.u_min, this.colorScale.min);
+    gl.uniform1f(this.uniforms.u_max, this.colorScale.max);
+    gl.uniform1f(this.uniforms.u_noDataMin, FLOAT32_FULL_MIN);
+    gl.uniform1f(this.uniforms.u_noDataMax, FLOAT32_FULL_MAX);
+    gl.uniform1f(this.uniforms.u_fillValue, 0);
+    gl.uniform1i(this.uniforms.u_useFillValue, 0);
+    gl.uniform1f(this.uniforms.u_scaleFactor, 1.0);
+    gl.uniform1f(this.uniforms.u_addOffset, 0.0);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // Read rendered RGBA pixels back from the FBO.
+    // readPixels() reads from y=0 (bottom of framebuffer, WebGL convention) upward,
+    // while the canvas ImageData convention has y=0 at the top, so we flip rows below.
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+
+    // Unbind and clean up per-frame resources
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindVertexArray(null);
+    gl.deleteTexture(dataTexture);
+
+    // Write pixels to a 2D canvas with Y-axis flip: framebuffer row 0 (bottom) →
+    // canvas row (height-1) (bottom), framebuffer row (height-1) (top) → canvas row 0 (top).
+    const outputCanvas = document.createElement('canvas');
+    outputCanvas.width = width;
+    outputCanvas.height = height;
+    const ctx = outputCanvas.getContext('2d')!;
+    const imageData = ctx.createImageData(width, height);
+    const rowBytes = width * 4;
+    for (let row = 0; row < height; row++) {
+      const srcOffset = (height - 1 - row) * rowBytes;
+      imageData.data.set(pixels.subarray(srcOffset, srcOffset + rowBytes), row * rowBytes);
+    }
+    ctx.putImageData(imageData, 0, 0);
+    return outputCanvas;
   }
 
   private createElevationSlicePrimitive(elevationIndex: number) {
@@ -423,12 +651,12 @@ export class ZarrCubeProvider {
     }
     this.elevationSliceIndex = elevationIndex;
     const { viewer, nx, ny, nz, indicesOrder, strides, rect } = this.getSliceParameters();
-    const outputCanvas = this.createCanvas(nx, ny);
-    const { canvas, ctx } = outputCanvas;
-    let imgData = outputCanvas.imgData;
     const elevationSliceIndex = this.flipElevation
       ? nz - 1 - this.elevationSliceIndex
       : this.elevationSliceIndex;
+
+    // Extract raw float values for the horizontal slice (GPU colormap applied later)
+    const data = new Float32Array(nx * ny);
     for (let y = 0; y < ny; y++) {
       for (let x = 0; x < nx; x++) {
         const coord: Record<string, number> = {
@@ -440,12 +668,11 @@ export class ZarrCubeProvider {
           coord[indicesOrder[0]] * strides[indicesOrder[0]] +
           coord[indicesOrder[1]] * strides[indicesOrder[1]] +
           coord[indicesOrder[2]] * strides[indicesOrder[2]];
-        const value = this.volumeData.data[idx];
-        const pixelIdx = (y * nx + x) * 4;
-        imgData = updateImgData(value, pixelIdx, imgData, this.colorScale, this.opacity);
+        data[y * nx + x] = this.volumeData.data[idx];
       }
     }
-    ctx.putImageData(imgData, 0, 0);
+
+    const canvas = this.renderSliceWithWebGL(data, nx, ny);
     const elevationValue = this.dimensionValues.elevation[elevationSliceIndex];
     const heightMeters = calculateHeightMeters(
       elevationValue as number,
@@ -592,9 +819,10 @@ export class ZarrCubeProvider {
     }
     this.latSliceIndex = latIndex;
     const { viewer, nx, ny, nz, indicesOrder, strides } = this.getSliceParameters();
-    const outputCanvas = this.createCanvas(nx, nz);
-    const { canvas, ctx } = outputCanvas;
-    let imgData = outputCanvas.imgData;
+
+    // Extract raw float values for the vertical (longitude) slice
+    // canvasY = nz-1-z so that z=0 (lowest elevation) maps to the bottom of the canvas
+    const data = new Float32Array(nx * nz);
     for (let z = 0; z < nz; z++) {
       const elevationSliceIndex = this.flipElevation ? nz - z - 1 : z;
       for (let x = 0; x < nx; x++) {
@@ -607,14 +835,12 @@ export class ZarrCubeProvider {
           coord[indicesOrder[0]] * strides[indicesOrder[0]] +
           coord[indicesOrder[1]] * strides[indicesOrder[1]] +
           coord[indicesOrder[2]] * strides[indicesOrder[2]];
-
-        const value = this.volumeData.data[idx];
         const canvasY = nz - 1 - z;
-        const pixelIdx = (canvasY * nx + x) * 4;
-        imgData = updateImgData(value, pixelIdx, imgData, this.colorScale, this.opacity);
+        data[canvasY * nx + x] = this.volumeData.data[idx];
       }
     }
-    ctx.putImageData(imgData, 0, 0);
+
+    const canvas = this.renderSliceWithWebGL(data, nx, nz);
     const primitive = this.calculatePrimitive(nx, ny, nz, canvas, 'lon');
 
     viewer.scene.primitives.add(primitive);
@@ -630,9 +856,10 @@ export class ZarrCubeProvider {
     }
     this.lonSliceIndex = lonIndex;
     const { viewer, nx, ny, nz, indicesOrder, strides } = this.getSliceParameters();
-    const outputCanvas = this.createCanvas(ny, nz);
-    const { canvas, ctx } = outputCanvas;
-    let imgData = outputCanvas.imgData;
+
+    // Extract raw float values for the vertical (latitude) slice
+    // canvasY = nz-1-z so that z=0 (lowest elevation) maps to the bottom of the canvas
+    const data = new Float32Array(ny * nz);
     for (let z = 0; z < nz; z++) {
       const elevationSliceIndex = this.flipElevation ? nz - z - 1 : z;
       for (let y = 0; y < ny; y++) {
@@ -645,13 +872,12 @@ export class ZarrCubeProvider {
           coord[indicesOrder[0]] * strides[indicesOrder[0]] +
           coord[indicesOrder[1]] * strides[indicesOrder[1]] +
           coord[indicesOrder[2]] * strides[indicesOrder[2]];
-        const value = this.volumeData.data[idx];
         const canvasY = nz - 1 - z;
-        const pixelIdx = (canvasY * ny + y) * 4;
-        imgData = updateImgData(value, pixelIdx, imgData, this.colorScale, this.opacity);
+        data[canvasY * ny + y] = this.volumeData.data[idx];
       }
     }
-    ctx.putImageData(imgData, 0, 0);
+
+    const canvas = this.renderSliceWithWebGL(data, ny, nz);
     const primitive = this.calculatePrimitive(nx, ny, nz, canvas, 'lat');
 
     viewer.scene.primitives.add(primitive);
@@ -676,5 +902,20 @@ export class ZarrCubeProvider {
    */
   destroy(): void {
     this.clear();
+    if (this.gl) {
+      if (this.colorTexture) this.gl.deleteTexture(this.colorTexture);
+      if (this.fboTexture) this.gl.deleteTexture(this.fboTexture);
+      if (this.fbo) this.gl.deleteFramebuffer(this.fbo);
+      if (this.vao) this.gl.deleteVertexArray(this.vao);
+      if (this.glProgram) this.gl.deleteProgram(this.glProgram);
+      if (this.quadBuffer) this.gl.deleteBuffer(this.quadBuffer);
+      this.colorTexture = null;
+      this.fboTexture = null;
+      this.fbo = null;
+      this.vao = null;
+      this.glProgram = null;
+      this.quadBuffer = null;
+      this.gl = null;
+    }
   }
 }
